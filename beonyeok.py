@@ -16,7 +16,7 @@ import tkinter as tk
 
 import settings
 from brain import Brain, parse_sg
-from ears import LANGS, Ears, asks, much
+from ears import LANGS, ONE_OF, Ears, asks, much
 from icons import icon
 from loopback import Loopback
 
@@ -41,7 +41,7 @@ WARN = "#ffb454"
 FONT = "Malgun Gothic"
 # 이름: (아이콘, 설명)
 MENU = [("close", "닫기"), ("trash", "화면 지우기"), ("memo", "회의 메모 열기"), ("big", "글자 크게"), ("small", "글자 작게"),
-        ("pause", "멈춤"), ("lang", "상대가 쓰는 말"), ("auto", "자동 제안"), ("reply", "지금 답변 제안")]
+        ("pause", "멈춤"), ("auto", "자동 제안"), ("reply", "지금 답변 제안")]
 # 원문 · 대본의 글자체 - 맑은 고딕에 없는 한자 · 가나가 섞여 보이지 않게
 FACE = {"ja": "Yu Gothic UI", "zh": "Microsoft YaHei UI", "tw": "Microsoft JhengHei UI", "yue": "Microsoft JhengHei UI"}
 
@@ -64,7 +64,7 @@ class Window:
         r.configure(bg=BG)
         self.k = k = r.winfo_fpixels("1i") / 96
         r.tk.call("tk", "scaling", k * 96 / 72)
-        self.conf = {"w": 900, "h": 400, "font": 1.0, "auto": True, "lang": "en"}
+        self.conf = {"w": 900, "h": 400, "font": 1.0, "auto": True, "langs": ["en"]}
         try:
             with open(SAVED, encoding="utf-8") as f:
                 self.conf.update(json.load(f))
@@ -78,7 +78,7 @@ class Window:
         r.attributes("-topmost", True)
         r.attributes("-alpha", args.alpha)
         self.auto, self.paused = self.conf["auto"] and not args.no_auto, False
-        self.lang = args.lang if args.lang in LANGS else self.conf["lang"] if self.conf["lang"] in LANGS else "en"
+        self.langs = [c for c in LANGS if c in (args.lang or self.conf["langs"])] or ["en"]
         self._build(k)
         self._fonts()
         self._buttons()
@@ -89,7 +89,7 @@ class Window:
         self.brain = Brain(lambda *a: self.q.put(a), settings.memo, c["url"], c["model"], c["key"])
         self.ears = Ears(c["gpu"], c["cpu"], lambda *a: self.q.put(("said",) + a), lambda s: self.q.put(("partial", s)), lambda s: self.q.put(("state", s)),
                          lambda on: self.q.put(("light", on)), self.brain.go.set)
-        self.ears.lang = self.brain.lang = self.lang
+        self.ears.langs, self.brain.lang = self.langs, self.langs[0]
         self.brain.start()
         self.ears.start()
         self.sound = Loopback(self.ears.feed, lambda s: s and self.q.put(("state", s)))
@@ -112,7 +112,7 @@ class Window:
         b.pack(side="left", padx=(px(6), px(10)))
         self.state.pack(side="left")
         do = {"close": self.close, "trash": self.clear, "memo": lambda: os.startfile(settings.MEMO), "big": lambda: self.zoom(.1), "small": lambda: self.zoom(-.1),
-              "pause": self.pause, "lang": self.choose, "auto": self.toggle, "reply": self.suggest}
+              "pause": self.pause, "auto": self.toggle, "reply": self.suggest}
         self.btn, self.tips, self.tip, self.pics = {}, dict(MENU), None, {}
         for name, _ in MENU:
             x = tk.Label(head, bg=BG, cursor="hand2", padx=px(6), pady=px(5))
@@ -125,6 +125,13 @@ class Window:
             x.bind("<Button-1>", lambda e: setattr(self, "grab", (e.x_root - r.winfo_x(), e.y_root - r.winfo_y())))
             x.bind("<B1-Motion>", lambda e: r.geometry("+%d+%d" % (e.x_root - self.grab[0], e.y_root - self.grab[1])))
             x.bind("<ButtonRelease-1>", lambda e: self.save())
+        tags = tk.Frame(body, bg=BG)
+        tags.pack(fill="x", padx=px(8), pady=(0, px(4)))
+        self.chip = {}
+        for c, x in LANGS.items():                         # 상대가 쓰는 말 - 여러 개를 켤 수 있다
+            w = self.chip[c] = tk.Label(tags, text=x[0], cursor="hand2", font=(FONT, 9), padx=px(8), pady=px(2))
+            w.pack(side="left", padx=(0, px(5)))
+            w.bind("<Button-1>", lambda e, c=c: self.speak(c))
         foot = tk.Frame(body, bg=BG)
         foot.pack(side="bottom", fill="x", padx=px(8), pady=(0, px(4)))
         self.entry = tk.Entry(foot, bg=LINE, fg=FG, insertbackground=FG, relief="flat")
@@ -141,11 +148,12 @@ class Window:
         self.gist.pack(fill="x")
         self.script = tk.Label(side, text="", bg=BG, fg=FG, anchor="w", justify="left")
         self.script.pack(fill="x")
-        self.sound_as = tk.Label(side, text="", bg=BG, fg=FG, anchor="w", justify="left")     # 한글 발음 - 영어가 아닐 때만 보인다
+        self.sound_as = tk.Label(side, text="", bg=BG, fg=FG, anchor="w", justify="left")     # 발음(일본어는 로마자, 나머지는 한글) - 영어가 아닐 때만 보인다
         side.bind("<Configure>", lambda e: [x.configure(wraplength=e.width - 4) for x in (self.gist, self.script, self.sound_as)])
         t = self.text = tk.Text(body, bg=BG, relief="flat", wrap="word", highlightthickness=0, padx=px(8), pady=0,
                                 state="disabled", cursor="arrow", height=1)
         t.pack(fill="both", expand=True)
+        t.bind("<Configure>", lambda e: t.after_idle(t.see, "end"))      # 대답 칸이 커져 줄어들어도 마지막 자막이 보이게
         self.live = ""
         r.bind("<Control-MouseWheel>", lambda e: self.zoom(.1 if e.delta > 0 else -.1))
         self._edges(px(6))
@@ -182,21 +190,28 @@ class Window:
 
     def _fonts(self):
         z = lambda n: max(7, round(n * self.conf["font"]))      # noqa: E731
-        t, face = self.text, FACE.get(self.lang)
+        t = self.text
         t.configure(font=(FONT, z(15), "bold"))
-        t.tag_configure("en", foreground=DIM, font=(face or FONT, z(10)), spacing1=self.px(6))
+        for c in LANGS:
+            t.tag_configure("in_" + c, foreground=DIM, font=(FACE.get(c, FONT), z(10)), spacing1=self.px(6))
         t.tag_configure("ko", foreground=FG, font=(FONT, z(15), "bold"))
         t.tag_configure("old", foreground=SUB, font=(FONT, z(12)))
-        t.tag_configure("live", foreground=DIM, font=(face or FONT, z(11)), spacing1=self.px(6))
+        t.tag_configure("live", foreground=DIM, font=(FACE.get(self.langs[0], FONT), z(11)), spacing1=self.px(6))
         self.gist.configure(font=(FONT, z(10)))
-        self.script.configure(font=(face, z(14)) if face else (FONT, z(15), "bold"))
+        self._script_font()
         self.sound_as.configure(font=(FONT, z(14), "bold"))
         self.entry.configure(font=(FONT, z(11)))
         t.see("end")
 
+    def _script_font(self, lang=None):
+        """대본은 그 말의 글자체로."""
+        self.script_in = lang or getattr(self, "script_in", self.langs[0])
+        face, z = FACE.get(self.script_in), lambda n: max(7, round(n * self.conf["font"]))
+        self.script.configure(font=(face, z(14)) if face else (FONT, z(15), "bold"))
+
     def save(self):
         r = self.root
-        self.conf.update(x=r.winfo_x(), y=r.winfo_y(), w=round(r.winfo_width() / self.k), h=round(r.winfo_height() / self.k), auto=self.auto, lang=self.lang)
+        self.conf.update(x=r.winfo_x(), y=r.winfo_y(), w=round(r.winfo_width() / self.k), h=round(r.winfo_height() / self.k), auto=self.auto, langs=self.langs)
         try:
             with open(SAVED, "w", encoding="utf-8") as f:
                 json.dump(self.conf, f, ensure_ascii=False)
@@ -246,7 +261,8 @@ class Window:
         """켜고 끄는 상태를 아이콘 밝기와 설명에 보인다."""
         self.tips["auto"] = "자동 제안 켜짐 - 누르면 끔" if self.auto else "자동 제안 꺼짐 - 누르면 켬"
         self.tips["pause"] = "이어 듣기" if self.paused else "멈춤"
-        self.tips["lang"] = "상대가 쓰는 말: " + LANGS[self.lang][0]
+        for c, w in self.chip.items():
+            w.configure(bg=FG if c in self.langs else LINE, fg=BG if c in self.langs else SUB)
         for name, _ in MENU:
             shape = "play" if name == "pause" and self.paused else name
             color = FG if (name == "auto" and self.auto) or (name == "pause" and self.paused) or name == "reply" else DIM if name == "auto" else SUB
@@ -258,19 +274,16 @@ class Window:
         self._buttons()
         self.save()
 
-    def choose(self):
-        """상대가 쓰는 말 고르기."""
-        b, pick = self.btn["lang"], tk.StringVar(value=self.lang)
-        m = tk.Menu(self.root, tearoff=0, bg=LINE, fg=FG, activebackground=DIM, activeforeground=FG, selectcolor=FG, font=(FONT, 11))
-        for code, x in LANGS.items():
-            m.add_radiobutton(label=x[0], value=code, variable=pick, command=lambda: self.speak(pick.get()))
-        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
-
-    def speak(self, code):
-        self.lang = self.ears.lang = self.brain.lang = code
+    def speak(self, c):
+        """상대가 쓰는 말 켜고 끄기. 하나는 늘 켜져 있다."""
+        on = set(self.langs) ^ {c}
+        if c in on and c in ONE_OF:
+            on -= set(ONE_OF) - {c}
+        self.langs = self.ears.langs = [x for x in LANGS if x in on] or [c]
+        if self.brain.lang not in self.langs:
+            self.brain.lang = self.langs[0]
         self._fonts()
         self._buttons()
-        self.state.configure(text="상대가 쓰는 말: " + LANGS[code][0])
         self.save()
 
     def pause(self):
@@ -331,14 +344,15 @@ class Window:
         same, self.live = s == self.live, s
         return not same
 
-    def on_said(self, text, end, written, rest):
+    def on_said(self, text, end, written, rest, lang):
         if not re.search(r"\w", text):
             return False
         self.next_id += 1
-        row = {"id": self.next_id, "text": text, "ko": "", "end": end, "written": written}
+        row = {"id": self.next_id, "text": text, "ko": "", "end": end, "written": written, "lang": lang}
         self.rows = (self.rows + [row])[-30:]
         self.live = ""
         self.brain.heard = (self.brain.heard + [text])[-12:]
+        self.brain.lang = lang                             # 대답은 상대가 마지막으로 쓴 말로
         self.brain.put("tr", row)
         self.since += much(text)
         ask = asks(text) or (rest and self.since >= 8)
@@ -361,9 +375,11 @@ class Window:
             self.log.writerow(["번역", *("%.2f" % (x - i["end"]) for x in (i["written"], first or done, done)), " ".join(x["text"] for x in items), ko, "CPU" if self.light else "GPU"])
             self.logf.flush()
 
-    def on_sg(self, s, done):
+    def on_sg(self, s, done, lang=None):
         ko, script, read = parse_sg(s)
-        if self.lang == "en":
+        if lang and lang != self.script_in:
+            self._script_font(lang)
+        if self.script_in == "en":
             read = ""
         if ko or not s:
             self.gist.configure(text=ko, fg=SUB)
@@ -390,7 +406,7 @@ class Window:
         for n, r in enumerate(rows):
             if n:
                 t.insert("end", "\n")
-            t.insert("end", r["text"], "en")
+            t.insert("end", r["text"], "in_" + r["lang"])
             if r["ko"]:
                 t.insert("end", "\n" + r["ko"], "ko" if n >= len(rows) - 2 else "old")
         if self.live:
@@ -401,7 +417,7 @@ class Window:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--lang", choices=LANGS, help="상대가 쓰는 말 - 안 적으면 지난번에 고른 것")
+    p.add_argument("--lang", choices=LANGS, nargs="+", help="상대가 쓰는 말 - 안 적으면 지난번에 고른 것")
     p.add_argument("--alpha", type=float, default=0.86)
     p.add_argument("--no-auto", action="store_true", help="답변 자동 제안 끄고 시작")
     p.add_argument("--log", help="시험용 - 시각과 글을 이 CSV 에 적는다")

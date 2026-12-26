@@ -27,8 +27,8 @@ LANGS = {
     "tw": ("대만 중국어", "zh", "Taiwanese Mandarin, traditional characters and Taiwan wording", "您好,現在開始開會。可以嗎? 那麼,請看資料的第三頁。"),
     "yue": ("광동어(홍콩)", "yue", "spoken Hong Kong Cantonese, traditional characters. For READ, take the Cantonese jyutping of every character, never Mandarin (你好 네이호우, 多謝 또제, 我哋 응오데이, 會 우이, 關於 관위, 兩個月 렝고윳)", "你好,而家開始開會。可唔可以呀? 咁,請睇資料嘅第三頁。"),
     "es": ("스페인어", "es", "Spanish", None),
-    "auto": ("자동으로 알아내기", None, "the language THEM speak", None),
 }
+ONE_OF = ("zh", "tw", "yue")     # 소리로는 서로 가리지 못해 한 번에 하나만 고른다
 # 말끝의 조용한 데서 Whisper 가 지어내는 유튜브 자막 투 인사말 - 회의에서는 나올 일이 거의 없어 지운다
 MADE_UP = re.compile(r"(我们下期再见|我們下期再見|(谢谢|謝謝|感谢|感謝)(大家)?(的)?(观看|觀看|收看|收听|收聽)|ご視聴ありがとうございました|チャンネル登録(を)?お願いします"
                      r"|¡?Gracias por ver el v[ií]deo!?|Subtítulos (realizados )?por la comunidad de Amara\.org)[。.!！]?")
@@ -83,7 +83,7 @@ def fetch(name):
 
 
 class Ears(threading.Thread):
-    """소리를 받아 문장이 끝나는 대로 say(글, 말이 끝난 시각, 받아쓴 시각, 쉬었는지) 를 부른다. 말하는 도중의 글은 partial(글)."""
+    """소리를 받아 문장이 끝나는 대로 say(글, 말이 끝난 시각, 받아쓴 시각, 쉬었는지, 어느 말인지) 를 부른다. 말하는 도중의 글은 partial(글)."""
 
     def __init__(self, gpu, cpu, say, partial, state, light=lambda on: None, loaded=lambda: None):
         super().__init__(daemon=True, name="ears")
@@ -91,7 +91,7 @@ class Ears(threading.Thread):
         self.say, self.partial, self.state, self.light, self.loaded = say, partial, state, light, loaded
         self.lock, self.new = threading.Lock(), 0
         self.buf, self.end = np.zeros(0, np.float32), time.perf_counter()
-        self.lang, self.on = "en", True           # lang 은 LANGS 의 이름
+        self.langs, self.on, self.sure = ["en"], True, None       # langs 는 LANGS 의 이름들
 
     def feed(self, a):
         with self.lock:
@@ -113,16 +113,30 @@ class Ears(threading.Thread):
         list(m.transcribe(np.zeros(RATE, np.float32), language="en", beam_size=1, temperature=0)[0])
         return m
 
-    def _hear(self, a, words):
-        """받아쓴 조각들. 그래픽카드가 제때 답하지 않으면 가벼운 모델로 바로 다시 받아쓴다."""
-        _, lang, _, sample = LANGS[self.lang]
+    def _which(self, m, a):
+        """고른 말이 여럿이면 지금 들리는 소리가 그중 어느 말인지 알아본다."""
+        langs = self.langs
+        if len(langs) == 1 or self.sure in langs:
+            return langs[0] if len(langs) == 1 else self.sure
+        p = dict(m.detect_language(a)[2])
+        near = lambda c: p.get("zh" if c in ONE_OF else LANGS[c][1], 0)      # noqa: E731  소리만으로는 광동어도 중국어로 나온다
+        c = max(langs, key=near)
+        if len(a) > 2 * RATE and near(c) > 0.8:
+            self.sure = c                          # 이 말이 끝날 때까지 다시 알아보지 않는다(한 번에 0.2초)
+        return c
 
+    def _code(self, m, c):
+        return "zh" if c == "yue" and m is self.small else LANGS[c][1]          # 가벼운 모델은 광동어를 몰라 중국어로 듣는다
+
+    def _hear(self, a, words):
+        """받아쓴 조각들과 어느 말인지. 그래픽카드가 제때 답하지 않으면 가벼운 모델로 바로 다시 받아쓴다."""
         def run(m):
-            segs, _ = m.transcribe(a, language="zh" if lang == "yue" and m is self.small else lang,     # 가벼운 모델은 광동어를 몰라 중국어로 듣는다
-                                   beam_size=1, temperature=0, condition_on_previous_text=False, initial_prompt=sample,
+            c = self._which(m, a)
+            sample = LANGS[c][3]
+            segs, _ = m.transcribe(a, language=self._code(m, c), beam_size=1, temperature=0, condition_on_previous_text=False, initial_prompt=sample,
                                    max_new_tokens=60 + len(a) // RATE * 20, word_timestamps=words, without_timestamps=not words)
             return [s for s in segs if s.compression_ratio < 2.6 and not (s.no_speech_prob > 0.8 and s.avg_logprob < -0.8)   # 지어낸 글 · 되풀이를 거른다
-                    and not (sample and len(s.text.strip()) > 5 and s.text.strip() in sample)]                               # 잡음에 보기글을 따라 읊은 것
+                    and not (sample and len(s.text.strip()) > 5 and s.text.strip() in sample)], c                            # 잡음에 보기글을 따라 읊은 것
         now = time.perf_counter()
         if self.job.done():
             if self.big is None:                   # 큰 모델을 올리던 일이 끝났다
@@ -180,15 +194,17 @@ class Ears(threading.Thread):
                 continue                           # 밀리는 중 - 말이 끝나거나 꽤 쌓일 때까지 기다린다
             t0, asked = time.perf_counter(), len(a) / RATE
             if quiet >= PAUSE:                     # 말이 끝났으니 전부 확정 - 낱말마다의 시각이 필요 없어 더 빠르다
-                text = MADE_UP.sub("", "".join(s.text for s in self._hear(a, False))).strip()
+                segs, lang = self._hear(a, False)
+                text = MADE_UP.sub("", "".join(s.text for s in segs)).strip()
                 now = time.perf_counter()
                 took, asked = now - t0, 0
                 self._cut(spans[-1]["end"] + int(0.3 * RATE))
                 if text:
-                    self.say(text, end - quiet, now, True)
+                    self.say(text, end - quiet, now, True, lang)
                 self.partial("")
                 continue
-            words = [w for s in self._hear(a, True) for w in s.words]
+            segs, lang = self._hear(a, True)
+            words = [w for s in segs for w in s.words]
             now = time.perf_counter()
             took = now - t0
             if not words:
@@ -198,7 +214,7 @@ class Ears(threading.Thread):
                 stop = words[n - 1].end
                 self._cut(int(min(stop + 0.05, words[n].start if n < len(words) else stop + 0.05) * RATE))
                 asked = 0
-                self.say("".join(w.word for w in words[:n]).strip(), min(end, end - len(a) / RATE + stop), now, False)
+                self.say("".join(w.word for w in words[:n]).strip(), min(end, end - len(a) / RATE + stop), now, False, lang)
             self.partial("".join(w.word for w in words[n:]).strip())
 
     @staticmethod
@@ -218,4 +234,4 @@ class Ears(threading.Thread):
     def _cut(self, n):
         with self.lock:
             if n > 0:
-                self.buf = self.buf[n:]
+                self.buf, self.sure = self.buf[n:], None
