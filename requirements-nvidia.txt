@@ -1,0 +1,5 @@
+# -*- coding: utf-8 -*-
+# 엔비디아 그래픽카드로 받아쓸 때 필요한 부품(약 1.1GB). install.bat 이 카드가 있을 때만 설치합니다.
+# cuDNN 은 ctranslate2 4.6.1 에 든 것과 같은 버전이어야 합니다 - 다르면 받아쓰다가 꺼질 수 있습니다.
+nvidia-cublas-cu12==12.1.3.1
+nvidia-cudnn-cu12==9.1.0.70

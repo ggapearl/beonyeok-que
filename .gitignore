@@ -1,0 +1,8 @@
+# 각자의 설정 · 회의 메모 (키 · 회사 이야기가 들어 있을 수 있음)
+설정.ini
+회의메모.txt
+창.json
+*.csv
+.venv/
+__pycache__/
+_icon_check.png
